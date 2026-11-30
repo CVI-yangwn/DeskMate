@@ -5,6 +5,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   screen,
   shell,
   Tray,
@@ -23,8 +24,9 @@ import type {
   UtterancePlan,
 } from '../shared/types';
 import { BrainService } from './brain';
+import { CaptureSchedule } from './captureSchedule';
 import { startEventBridge, type EventBridge } from './eventBridge';
-import { readActiveWindow } from './perception';
+import { getIdleSeconds, readActiveWindow } from './perception';
 import { listSayVoices } from './tts';
 import {
   createAvatarWindow,
@@ -50,6 +52,7 @@ let hitTimer: NodeJS.Timeout | null = null;
 let scanTimer: NodeJS.Timeout | null = null;
 let dreamTimer: NodeJS.Timeout | null = null;
 let foregroundTimer: NodeJS.Timeout | null = null;
+let detachPowerEvents: (() => void) | null = null;
 let lastForegroundKey = '';
 let eventBridge: EventBridge | null = null;
 
@@ -341,46 +344,127 @@ function startPerceptionLoop(): void {
       brain.getScanIntervalMs(),
   );
 
+  // 默认沿用配置的间隔，行为与改动前一致。只有显式打开 DESKMATE_FAST_CAPTURE=1
+  // 才启用 1 秒档 —— 1 秒档必须先有帧差门，否则视觉调用量会涨一个量级。
+  const fastCapture = process.env.DESKMATE_FAST_CAPTURE === '1';
+  const captureSchedule = new CaptureSchedule({
+    activeMs: fastCapture ? 1_000 : baseInterval,
+    batteryMs: fastCapture ? 3_000 : baseInterval,
+    slowMs: fastCapture ? 15_000 : Math.max(baseInterval, 180_000),
+    idleSlowSec: fastCapture ? 120 : 300,
+  });
+
+  let locked = false;
+  let suspended = false;
+  let lastTier = captureSchedule.tier;
+
+  const refreshSignals = () => {
+    captureSchedule.update({
+      locked,
+      suspended,
+      dnd: brain.isDnd() || brain.isPerceptionPaused(),
+      idleSec: getIdleSeconds(),
+      onBattery: powerMonitor.isOnBatteryPower(),
+    });
+    const tier = captureSchedule.tier;
+    if (tier !== lastTier) {
+      lastTier = tier;
+      const stats = captureSchedule.stats();
+      console.info(
+        `[capture] ${tier} delay=${stats.delayMs}ms idle=${stats.idleSec}s battery=${stats.onBattery} scans=${stats.scans} skipped=${stats.skipped}`,
+      );
+    }
+  };
+
+  // 保留改动前的后退策略：没有变化时更快再看一眼，idle 超过 5 分钟拉长间隔。
   const nextDelay = (result: Awaited<ReturnType<typeof scanAndBroadcast>>): number => {
     if (!result.changed) return 30_000;
     if (result.state.idleSec > 300) return 180_000;
     return baseInterval;
   };
 
-  const schedule = (delay: number) => {
+  const schedule = (delay = captureSchedule.delay()) => {
     if (scanTimer) clearTimeout(scanTimer);
-    scanTimer = setTimeout(async () => {
-      if (brain.isDnd() || brain.isPerceptionPaused()) {
-        schedule(60_000);
-        return;
-      }
-      try {
-        const result = await scanAndBroadcast();
-        schedule(nextDelay(result));
-      } catch (error) {
-        console.warn('自动扫描失败', error);
-        schedule(baseInterval);
-      }
-    }, delay);
+    scanTimer = setTimeout(() => void runAutoScan('timer', delay), delay);
+  };
+
+  const runAutoScan = async (
+    reason = 'timer',
+    waitedMs = captureSchedule.currentConfig.activeMs,
+  ): Promise<void> => {
+    refreshSignals();
+    if (captureSchedule.paused) {
+      const active = captureSchedule.currentConfig.activeMs;
+      captureSchedule.noteSkip(Math.max(1, Math.round(waitedMs / active)));
+      const stats = captureSchedule.stats();
+      console.info(
+        `[capture] skipped tier=${stats.tier} reason=${reason} scanned=${stats.scans} avoided=${stats.avoidedScans}`,
+      );
+      schedule();
+      return;
+    }
+    try {
+      const result = await scanAndBroadcast();
+      captureSchedule.noteScan();
+      schedule(fastCapture ? captureSchedule.delay() : nextDelay(result));
+    } catch (error) {
+      console.warn('自动扫描失败', error);
+      schedule(baseInterval);
+    }
+  };
+
+  // 锁屏/睡眠是硬信号，直接暂停；解锁/唤醒立刻看一眼，不等下一拍。
+  detachPowerEvents?.();
+  const onLock = () => {
+    locked = true;
+    refreshSignals();
+    schedule();
+  };
+  const onUnlock = () => {
+    locked = false;
+    void runAutoScan('unlock');
+  };
+  const onSuspend = () => {
+    suspended = true;
+    refreshSignals();
+    schedule();
+  };
+  const onResume = () => {
+    suspended = false;
+    void runAutoScan('resume');
+  };
+  const onPowerChange = () => {
+    refreshSignals();
+    schedule();
+  };
+
+  powerMonitor.on('lock-screen', onLock);
+  powerMonitor.on('unlock-screen', onUnlock);
+  powerMonitor.on('suspend', onSuspend);
+  powerMonitor.on('resume', onResume);
+  powerMonitor.on('on-ac', onPowerChange);
+  powerMonitor.on('on-battery', onPowerChange);
+  detachPowerEvents = () => {
+    powerMonitor.off('lock-screen', onLock);
+    powerMonitor.off('unlock-screen', onUnlock);
+    powerMonitor.off('suspend', onSuspend);
+    powerMonitor.off('resume', onResume);
+    powerMonitor.off('on-ac', onPowerChange);
+    powerMonitor.off('on-battery', onPowerChange);
   };
 
   schedule(5_000);
 
   if (foregroundTimer) clearInterval(foregroundTimer);
   foregroundTimer = setInterval(async () => {
-    if (brain.isDnd() || brain.isPerceptionPaused()) return;
+    refreshSignals();
+    if (captureSchedule.paused) return;
     const active = await readActiveWindow();
     if (!active) return;
     const key = `${active.app}|${active.title}`;
     if (lastForegroundKey && key !== lastForegroundKey) {
       lastForegroundKey = key;
-      try {
-        const result = await scanAndBroadcast();
-        if (scanTimer) clearTimeout(scanTimer);
-        schedule(nextDelay(result));
-      } catch (error) {
-        console.warn('前台窗口变化触发扫描失败', error);
-      }
+      await runAutoScan('window');
     } else {
       lastForegroundKey = key;
     }

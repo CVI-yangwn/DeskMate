@@ -382,12 +382,25 @@ export function formatWikiPage(page: WikiPage): string {
   const items = page.items
     .filter((item) => item.status === 'open')
     .slice(0, 8)
+    .map((item) => {
+      const age = Math.max(0, Math.floor((Date.now() - item.at) / (24 * 60 * 60_000)));
+      const text = item.text.replace(/\[\[[^\]]+\]\]/g, '');
+      return `- [${item.id}] ${text}${age >= 7 ? `（${age} 天未动）` : ''}`;
+    })
+    .join('\n');
+  const done = page.items
+    .filter(
+      (item) =>
+        item.status === 'done' && item.doneAt && Date.now() - item.doneAt <= 30 * 24 * 60 * 60_000,
+    )
+    .slice(0, 5)
     .map((item) => `- ${item.text.replace(/\[\[[^\]]+\]\]/g, '')}`)
     .join('\n');
   return [
     `### ${page.name}（${wikiTypeLabel(page.type)}）`,
     page.summary.replace(/\[\[[^\]]+\]\]/g, ''),
     items ? `未完成：\n${items}` : '',
+    done ? `最近已完成（不要再当待办）：\n${done}` : '',
   ]
     .filter(Boolean)
     .join('\n')

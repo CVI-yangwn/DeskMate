@@ -32,7 +32,12 @@ export interface DemoState {
   lastUpdated: number;
   app?: string;
   windowTitle?: string;
+  /** 记忆字段：一段话，说清在做什么、到哪一步、卡在哪 */
   activity?: string;
+  /** 展示字段：面板/气泡用的一行字 */
+  headline?: string;
+  /** 专注计时的任务身份：`app|entity`；换应用或换文件就归零 */
+  focusSubject?: string;
   lastScanAt?: number;
   lastCheckedAt?: number;
   lastAnalyzedAt?: number;
@@ -62,6 +67,27 @@ export interface ScanStats {
   analyzed: number;
 }
 
+export interface TokenUsageRecord {
+  at: number;
+  day: string;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  cacheHitTokens: number;
+  cacheMissTokens: number;
+  costUsd: number;
+}
+
+export interface TokenUsageSummary {
+  day: string;
+  calls: number;
+  promptTokens: number;
+  completionTokens: number;
+  cacheHitTokens: number;
+  cacheMissTokens: number;
+  costUsd: number;
+}
+
 export interface AppStatus {
   apiStatus: ApiStatus;
   apiMessage: string;
@@ -84,6 +110,7 @@ export interface AppStatus {
   perceptionPausedUntil?: number;
   excludedApps: string[];
   visionCallsThisHour: number;
+  usageToday: TokenUsageSummary;
   scanStats: ScanStats;
   wikiPageCount: number;
   ruleCount: number;
@@ -179,6 +206,18 @@ export interface WikiItem {
   status: 'open' | 'done';
   at: number;
   source?: string;
+  /** 标记完成的时间与依据，用于“这条到底是怎么清的” */
+  doneAt?: number;
+  doneReason?: string;
+}
+
+export interface OpenMemoryItem {
+  kind: 'wiki' | 'commitment';
+  id: string;
+  text: string;
+  pageId?: string;
+  pageName?: string;
+  ageDays: number;
 }
 
 export interface WikiSource {
@@ -365,7 +404,10 @@ export interface Inspection {
   title: string;
   /** 副屏/环境里看到、但不属于当前任务的东西，只作线索 */
   ambient?: string[];
+  /** 记忆：他到底在做什么、做到哪一步、卡在哪。可以长，供后续推理用 */
   activity: string;
+  /** 展示：面板一行、气泡一句。短是给它的，不是给 activity 的 */
+  headline: string;
   testStatus: TestResult;
   progress: number;
   struggle: number;

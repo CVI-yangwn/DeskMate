@@ -21,6 +21,9 @@ import type {
   MemoryHealth,
   MemoryKind,
   MemorySource,
+  OpenMemoryItem,
+  TokenUsageRecord,
+  TokenUsageSummary,
   ProactiveClue,
   ProactiveDelivery,
   ProactiveOutcome,
@@ -29,6 +32,7 @@ import type {
 } from '../shared/types';
 import { eventKindLabel } from './proactiveRules.ts';
 import { redactSensitive } from './redact.ts';
+import type { TaskGroup } from './tasks.ts';
 import {
   formatWikiContext,
   searchWikiPages,
@@ -76,6 +80,7 @@ export const MEMORY_TABLES = [
   'activity_corrections',
   'intentions',
   'intention_predictions',
+  'task_groups',
   'wiki_pages',
   'wiki_tombstones',
   'proactive_rules',
@@ -84,6 +89,7 @@ export const MEMORY_TABLES = [
   'daily_reports',
   'dream_runs',
   'agent_memory',
+  'token_usage',
 ] as const;
 
 /** 用户点“清空记忆”时要清的表；settings 保留，否则连开关都会被重置。 */
@@ -114,7 +120,14 @@ export interface ActivityObservationInput {
   at: number;
   app?: string;
   title?: string;
+  /** 记忆：一段话，允许长 */
   activity: string;
+  /** 展示：面板/气泡用的一行字 */
+  headline?: string;
+  /** 模型自评：这一步有没有推进（0–1） */
+  progress?: number;
+  /** 模型自评：这一步有多费劲（0–1） */
+  struggle?: number;
   displayNames?: string[];
   confidence?: number;
   captureKind?: string;
@@ -272,6 +285,12 @@ function detectKind(text: string, kind?: MemoryKind): MemoryKind {
 
 function normalize(text: string): string {
   return text.replace(/\s+/g, ' ').trim().slice(0, 500);
+}
+
+/** 0–1 的分数字段：缺省或非数字一律存 NULL，不要写 0 冒充"没进展"。 */
+function clampScore(value: number | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(1, Math.max(0, value));
 }
 
 export function localDay(date = new Date()): string {
@@ -776,6 +795,9 @@ export class MemoryStore {
         app TEXT,
         title TEXT,
         activity TEXT NOT NULL,
+        headline TEXT,
+        progress REAL,
+        struggle REAL,
         display_names TEXT,
         confidence REAL,
         capture_kind TEXT,
@@ -806,9 +828,22 @@ export class MemoryStore {
         step_count INTEGER NOT NULL DEFAULT 0,
         confidence REAL NOT NULL DEFAULT 0.5,
         source TEXT NOT NULL DEFAULT 'local',
+        task_key TEXT,
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS intentions_created ON intentions(created_at DESC);
+      -- 夜间把一天的意图段聚成"几件事"；跨应用，靠时间间隔连起来。
+      CREATE TABLE IF NOT EXISTS task_groups (
+        key TEXT PRIMARY KEY,
+        text TEXT NOT NULL,
+        start_at INTEGER NOT NULL,
+        end_at INTEGER NOT NULL,
+        apps TEXT NOT NULL DEFAULT '[]',
+        intention_ids TEXT NOT NULL DEFAULT '[]',
+        span_min INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS task_groups_start ON task_groups(start_at);
       CREATE TABLE IF NOT EXISTS intention_predictions (
         id TEXT PRIMARY KEY,
         text TEXT NOT NULL,
@@ -906,6 +941,19 @@ export class MemoryStore {
         updated_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS token_usage (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_miss_tokens INTEGER NOT NULL DEFAULT 0,
+        cost_usd REAL NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS token_usage_day ON token_usage(day, at DESC);
+
       CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(
         text,
         content='facts',
@@ -954,12 +1002,18 @@ export class MemoryStore {
     if (!intentionColumns.has('entity')) {
       this.db.exec('ALTER TABLE intentions ADD COLUMN entity TEXT');
     }
+    if (!intentionColumns.has('task_key')) {
+      this.db.exec('ALTER TABLE intentions ADD COLUMN task_key TEXT');
+    }
 
     for (const [name, definition] of [
       ['ocr_text', 'TEXT'],
       ['focus_text', 'TEXT'],
       ['change_note', 'TEXT'],
       ['entity', 'TEXT'],
+      ['headline', 'TEXT'],
+      ['progress', 'REAL'],
+      ['struggle', 'REAL'],
     ] as Array<[string, string]>) {
       if (!observationColumns.has(name)) {
         this.db.exec(`ALTER TABLE activity_log ADD COLUMN ${name} ${definition}`);
@@ -1746,6 +1800,100 @@ export class MemoryStore {
     return this.getWikiPage(page.id) ?? page;
   }
 
+  listOpenMemoryItems(query = '', limit = 30): OpenMemoryItem[] {
+    const clean = compact(query);
+    const now = Date.now();
+    const rows: OpenMemoryItem[] = [];
+    for (const page of this.listWikiPages(500)) {
+      for (const item of page.items) {
+        if (item.status !== 'open') continue;
+        const haystack = compact(`${page.name} ${item.text}`);
+        if (clean && !haystack.includes(clean) && !clean.includes(compact(item.text))) continue;
+        rows.push({
+          kind: 'wiki',
+          id: item.id,
+          text: item.text,
+          pageId: page.id,
+          pageName: page.name,
+          ageDays: Math.max(0, Math.floor((now - item.at) / (24 * 60 * 60_000))),
+        });
+      }
+    }
+    for (const commitment of this.getCommitments('open', 200)) {
+      const haystack = compact(commitment.text);
+      if (clean && !haystack.includes(clean) && !clean.includes(haystack)) continue;
+      rows.push({
+        kind: 'commitment',
+        id: commitment.id,
+        text: commitment.text,
+        ageDays: Math.max(0, Math.floor((now - commitment.at) / (24 * 60 * 60_000))),
+      });
+    }
+    return rows
+      .sort((a, b) => b.ageDays - a.ageDays)
+      .slice(0, Math.max(1, limit));
+  }
+
+  /**
+   * 用户明确说“做完了/发出去了/不用了”时，把 wiki 条目从 open 改成 done。
+   * 只做这一件事，不静默改摘要；摘要由聊天回复或下一次 Dreaming 处理。
+   */
+  completeWikiItem(
+    pageKey: string,
+    itemKey: string,
+    reason = '',
+    at = Date.now(),
+  ): { page: WikiPage; item: WikiPage['items'][number]; already: boolean } | null {
+    const page =
+      this.getWikiPage(pageKey) ??
+      this.getWikiPageByName(pageKey) ??
+      this.listWikiPages(500).find((candidate) =>
+        candidate.items.some((item) => item.id === itemKey),
+      );
+    if (!page) return null;
+    const cleanKey = compact(itemKey);
+    const partial = page.items.filter(
+      (candidate) =>
+        compact(candidate.text).includes(cleanKey) ||
+        cleanKey.includes(compact(candidate.text)),
+    );
+    const item =
+      page.items.find((candidate) => candidate.id === itemKey) ??
+      page.items.find((candidate) => compact(candidate.text) === cleanKey) ??
+      (partial.length === 1 ? partial[0] : undefined);
+    if (!item) return null;
+    if (item.status === 'done') return { page, item, already: true };
+
+    item.status = 'done';
+    item.doneAt = at;
+    item.doneReason = reason.replace(/\s+/g, ' ').trim().slice(0, 200);
+    page.changeLog.unshift({
+      at,
+      note: `完成：${item.text}${item.doneReason ? `（${item.doneReason}）` : ''}`,
+    });
+    page.changeLog = page.changeLog.slice(0, 20);
+    page.updatedAt = at;
+    const saved = this.saveWikiPage(page);
+    return { page: saved, item, already: false };
+  }
+
+  completeCommitmentByText(
+    query: string,
+    at = Date.now(),
+  ): { commitment: Commitment; already: boolean } | null {
+    const clean = compact(query);
+    if (!clean) return null;
+    const open = this.getCommitments('open', 200);
+    const exact = open.find((item) => compact(item.text) === clean);
+    const partial = open.filter(
+      (item) => compact(item.text).includes(clean) || clean.includes(compact(item.text)),
+    );
+    const target = exact ?? (partial.length === 1 ? partial[0] : undefined);
+    if (!target) return null;
+    void at;
+    return { commitment: target, already: !this.completeCommitment(target.id, true) };
+  }
+
   deleteWikiPage(id: string): boolean {
     const page = this.getWikiPage(id);
     if (page) {
@@ -2477,15 +2625,18 @@ export class MemoryStore {
     this.db
       .prepare(
         `INSERT INTO activity_log
-           (at, app, title, activity, display_names, confidence, capture_kind,
-            ocr_text, focus_text, change_note, entity)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (at, app, title, activity, headline, progress, struggle, display_names,
+            confidence, capture_kind, ocr_text, focus_text, change_note, entity)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         at,
         normalize(input.app ?? '').slice(0, 160) || null,
         normalize(input.title ?? '').slice(0, 240) || null,
         activity,
+        normalize(input.headline ?? '').slice(0, 120) || null,
+        clampScore(input.progress),
+        clampScore(input.struggle),
         JSON.stringify((input.displayNames ?? []).slice(0, 4)),
         Math.min(1, Math.max(0, Number(input.confidence) || 0)),
         input.captureKind ?? null,
@@ -2570,6 +2721,71 @@ export class MemoryStore {
       )
       .all(Math.round(since), Math.max(1, limit)) as unknown as IntentionRow[];
     return rows.map(toIntention);
+  }
+
+  /**
+   * 用一组"这件事"覆盖某天已有的分组，并把 task_key 回写到对应意图段。
+   * 夜里重跑是安全的：先删同一天旧的 key，再整批写入。
+   */
+  replaceTaskGroups(groups: TaskGroup[], dayPrefixes: string[]): number {
+    const now = Date.now();
+    const statement = this.db.prepare(
+      `INSERT OR REPLACE INTO task_groups
+         (key, text, start_at, end_at, apps, intention_ids, span_min, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const prefix of dayPrefixes) {
+      this.db.prepare("DELETE FROM task_groups WHERE key LIKE ?").run(`${prefix}%`);
+    }
+    for (const group of groups) {
+      statement.run(
+        group.key,
+        normalize(group.text) || '（未命名）',
+        Math.round(group.startAt),
+        Math.round(group.endAt),
+        JSON.stringify(group.apps.slice(0, 6)),
+        JSON.stringify(group.intentionIds.slice(0, 60)),
+        Math.max(0, Math.round(group.spanMin)),
+        now,
+      );
+      const update = this.db.prepare('UPDATE intentions SET task_key = ? WHERE id = ?');
+      for (const id of group.intentionIds) update.run(group.key, id);
+    }
+    return groups.length;
+  }
+
+  getTaskGroups(since: number, limit = 50): TaskGroup[] {
+    const rows = this.db
+      .prepare(
+        `SELECT key, text, start_at, end_at, apps, intention_ids, span_min
+         FROM task_groups WHERE start_at >= ? ORDER BY start_at ASC LIMIT ?`,
+      )
+      .all(Math.round(since), Math.max(1, limit)) as unknown as Array<{
+      key: string;
+      text: string;
+      start_at: number;
+      end_at: number;
+      apps: string;
+      intention_ids: string;
+      span_min: number;
+    }>;
+    return rows.map((row) => ({
+      key: row.key,
+      text: row.text,
+      startAt: Number(row.start_at) || 0,
+      endAt: Number(row.end_at) || 0,
+      apps: JSON.parse(row.apps || '[]') as string[],
+      intentionIds: JSON.parse(row.intention_ids || '[]') as string[],
+      spanMin: Number(row.span_min) || 0,
+    }));
+  }
+
+  /** 某个意图段被归到了哪件事上（面板用）。 */
+  getIntentionTaskKey(id: string): string | null {
+    const row = this.db.prepare('SELECT task_key FROM intentions WHERE id = ?').get(id) as
+      | { task_key?: string | null }
+      | undefined;
+    return row?.task_key ?? null;
   }
 
   /** 当前正在进行的意图：最后一段还没结束太久，就当它还在。 */
@@ -2795,6 +3011,57 @@ export class MemoryStore {
       (this.db.prepare('SELECT COUNT(*) AS count FROM activity_corrections').get() as { count: number })
         .count,
     );
+  }
+
+  recordTokenUsage(record: TokenUsageRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO token_usage
+         (at, day, model, prompt_tokens, completion_tokens, cache_hit_tokens, cache_miss_tokens, cost_usd)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.at,
+        record.day,
+        record.model,
+        record.promptTokens,
+        record.completionTokens,
+        record.cacheHitTokens,
+        record.cacheMissTokens,
+        record.costUsd,
+      );
+  }
+
+  getTokenUsageSummary(day: string): TokenUsageSummary {
+    const row = this.db
+      .prepare(
+        `SELECT
+           COUNT(*) AS calls,
+           COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+           COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+           COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens,
+           COALESCE(SUM(cache_miss_tokens), 0) AS cache_miss_tokens,
+           COALESCE(SUM(cost_usd), 0) AS cost_usd
+         FROM token_usage WHERE day = ?`,
+      )
+      .get(day) as {
+      calls: number;
+      prompt_tokens: number;
+      completion_tokens: number;
+      cache_hit_tokens: number;
+      cache_miss_tokens: number;
+      cost_usd: number;
+    };
+
+    return {
+      day,
+      calls: Number(row.calls),
+      promptTokens: Number(row.prompt_tokens),
+      completionTokens: Number(row.completion_tokens),
+      cacheHitTokens: Number(row.cache_hit_tokens),
+      cacheMissTokens: Number(row.cache_miss_tokens),
+      costUsd: Number(row.cost_usd),
+    };
   }
 
   clear(): void {

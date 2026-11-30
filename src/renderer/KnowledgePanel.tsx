@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
+import { formatUsd } from './usageFormat';
 import type {
   DreamRun,
+  TokenUsageSummary,
   KnowledgeView,
   ProactiveRule,
   WikiPage,
@@ -165,7 +167,13 @@ function PageCard({
   );
 }
 
-export function KnowledgePanel({ lastDreamAt }: { lastDreamAt?: number }) {
+export function KnowledgePanel({
+  lastDreamAt,
+  usageToday,
+}: {
+  lastDreamAt?: number;
+  usageToday?: TokenUsageSummary;
+}) {
   const [view, setView] = useState<KnowledgeView | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -283,6 +291,9 @@ export function KnowledgePanel({ lastDreamAt }: { lastDreamAt?: number }) {
           <span>{view.health.messages} 条对话</span>
           <span>{view.health.activityRows} 条活动</span>
           <span>注入 {view.health.injectionChars} 字</span>
+          {usageToday && usageToday.calls > 0 && (
+            <span title="按 DeepSeek 官方峰谷价估算">今日 {formatUsd(usageToday.costUsd)}</span>
+          )}
           {view.health.unsourcedPages > 0 && (
             <span className="warn">{view.health.unsourcedPages} 页无来源</span>
           )}

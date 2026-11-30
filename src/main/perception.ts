@@ -32,6 +32,8 @@ export interface CapturedFrame {
   captureKind: CaptureKind;
   displayId?: string;
   displayName?: string;
+  /** 整屏截图被裁到前台窗口边界：同屏其它窗口不在画面里 */
+  windowCropped?: boolean;
 }
 
 export function getScreenStatus(): ScreenStatus {
@@ -219,10 +221,57 @@ function encodeThumbnail(image: NativeImage, maxWidth: number): NativeImage {
   });
 }
 
+/**
+ * 把整屏缩略图裁到前台窗口边界。
+ *
+ * 这是“别把别的应用混着看”的第一道闸：模型的输入里就只有用户正在操作的那个窗口，
+ * 同屏背景里的 Word、聊天窗口、通知都不会进画面。
+ * 坐标系：display.bounds 是 DIP，缩略图按 maxWidth 等比缩放，两者用比例换算。
+ */
+function windowCropRect(
+  display: Display,
+  bounds: WindowBounds,
+  size: { width: number; height: number },
+): { x: number; y: number; width: number; height: number } | null {
+  const displayWidth = display.bounds.width;
+  const displayHeight = display.bounds.height;
+  if (displayWidth <= 0 || displayHeight <= 0) return null;
+
+  const scaleX = size.width / displayWidth;
+  const scaleY = size.height / displayHeight;
+  const left = (bounds.x - display.bounds.x) * scaleX;
+  const top = (bounds.y - display.bounds.y) * scaleY;
+  const right = (bounds.x + bounds.width - display.bounds.x) * scaleX;
+  const bottom = (bounds.y + bounds.height - display.bounds.y) * scaleY;
+
+  const x = Math.max(0, Math.round(left));
+  const y = Math.max(0, Math.round(top));
+  const width = Math.min(size.width - x, Math.round(right - left));
+  const height = Math.min(size.height - y, Math.round(bottom - top));
+  // 窗口被最小化/移出屏幕时裁出来会是一条边，交给调用方回退到窗口截图。
+  if (width < 40 || height < 40) return null;
+  return { x, y, width, height };
+}
+
+function cropToWindow(
+  image: NativeImage,
+  display: Display,
+  bounds: WindowBounds,
+): NativeImage | null {
+  const rect = windowCropRect(display, bounds, image.getSize());
+  if (!rect) return null;
+  try {
+    return image.crop(rect);
+  } catch {
+    return null;
+  }
+}
+
 async function captureDisplay(
   display: Display,
   active: ActiveWindowInfo | null,
   maxWidth: number,
+  cropTo?: WindowBounds,
 ): Promise<CapturedFrame | null> {
   const aspect = display.size.width > 0 ? display.size.height / display.size.width : 0.75;
   const thumbnailHeight = Math.max(1, Math.round(maxWidth * aspect));
@@ -241,7 +290,9 @@ async function captureDisplay(
 
   if (!source || source.thumbnail.isEmpty()) return null;
 
-  const image = encodeThumbnail(source.thumbnail, maxWidth);
+  const raw = source.thumbnail;
+  const cropped = cropTo ? cropToWindow(raw, display, cropTo) : null;
+  const image = encodeThumbnail(cropped ?? raw, maxWidth);
   const resized = image.getSize();
   const jpeg = image.toJPEG(72);
   const name = displayLabel(display);
@@ -254,9 +305,10 @@ async function captureDisplay(
     height: resized.height,
     hash: perceptualHash(image),
     capturedAt: Date.now(),
-    captureKind: 'display',
+    captureKind: cropped ? 'window' : 'display',
     displayId: String(display.id),
     displayName: name,
+    ...(cropped ? { windowCropped: true } : {}),
   };
 }
 
@@ -278,6 +330,74 @@ export async function captureFocusedDisplay(
   } catch {
     return null;
   }
+}
+
+/**
+ * 抓“用户正在看的那个窗口”，不抓整屏。
+ *
+ * 优先从前台显示器截图里裁出窗口矩形（保留 Retina 缩略图的清晰度），
+ * 裁不出来时才退回到窗口源截图。两条路都不会把同屏背景窗口带进来。
+ */
+export async function captureForegroundWindow(
+  active: ActiveWindowInfo | null,
+  maxWidth = 1280,
+): Promise<CapturedFrame | null> {
+  if (getScreenStatus() === 'denied' || getScreenStatus() === 'restricted') {
+    return null;
+  }
+  if (!active?.app) return null;
+
+  if (active.bounds) {
+    try {
+      const frame = await captureDisplay(
+        displayForWindow(active),
+        active,
+        maxWidth,
+        active.bounds,
+      );
+      if (frame?.windowCropped) return frame;
+      // 裁切失败（窗口最小化、坐标越界）时，窗口源截图仍然只含这个窗口。
+    } catch {
+      // fall through
+    }
+  }
+  return captureActiveWindow(maxWidth);
+}
+
+/**
+ * 一次扫描的输入：第 1 张只有前台窗口，其余显示器只作环境。
+ *
+ * 关键取舍：**前台显示器上被挡住的窗口不再截图**。以前抓整屏时，
+ * 同屏的 Word、聊天窗口会跟知识库一起进模型，模型再把“Word 里那栏还空着”
+ * 拼进“你正在做的事”。裁到窗口边界后，这类串味在输入端就没有素材了。
+ */
+export async function captureForegroundScene(
+  active: ActiveWindowInfo | null,
+  maxWidth = 1280,
+  includeAmbient = true,
+): Promise<CapturedFrame[]> {
+  if (getScreenStatus() === 'denied' || getScreenStatus() === 'restricted') {
+    return [];
+  }
+
+  const primary = await captureForegroundWindow(active, maxWidth);
+  if (!primary) return [];
+  const frames: CapturedFrame[] = [primary];
+  if (!includeAmbient) return frames;
+
+  const activeDisplay = displayForWindow(active);
+  for (const display of screen.getAllDisplays()) {
+    if (display.id === activeDisplay.id) continue;
+    try {
+      const frame = await captureDisplay(display, active, maxWidth);
+      if (!frame) continue;
+      // 副屏不是用户正在做的事：把 app 标成“环境”，别再冒充前台任务。
+      frames.push({ ...frame, app: '环境', title: displayLabel(display) });
+    } catch {
+      // try the remaining displays
+    }
+  }
+  return frames;
 }
 
 export async function captureAllDisplays(

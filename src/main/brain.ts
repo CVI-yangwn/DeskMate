@@ -43,6 +43,16 @@ import { createWatcherRuntime } from './gui/watcherRuntime';
 import { readFocusedText } from './ax';
 import { EMPTY_GATE, gateActivity } from './salience';
 import { diffLines, emptyDiff, firstErrorLine, typingDelta } from './change';
+import { stripUnsupportedArtifactSentencesIn } from './artifact';
+import { detectThirdPartyDialogue } from './dialogue';
+import { detectFriction, describeFriction, type FrictionInput } from './friction';
+import { participationFor } from './participation';
+import { focusSubjectLabel, nextFocusMinutes } from './focus';
+import {
+  inspectionMatchesForeground,
+  stripForeignAppMentions,
+  type WindowRef,
+} from './grounding';
 import {
   buildEveningFallback,
   buildMorningFallback,
@@ -63,6 +73,7 @@ import {
 } from './deepseek';
 import { fallbackCorrection, isCorrectionCue } from './correction';
 import { getDeepSeekEnv } from './env';
+import { localDayKey } from './pricing.ts';
 import {
   advanceSegment,
   buildBehaviorProfile,
@@ -74,6 +85,7 @@ import {
   isWorthRecording,
   localIntentionText,
   PUSH_THRESHOLD,
+  sameApp,
   sanitizeIntentionText,
   segmentToPrompt,
   type FinishedSegment,
@@ -85,7 +97,7 @@ import { MockBrain } from './mockBrain';
 import { runOcr } from './ocr';
 import {
   captureActiveWindow,
-  captureAllDisplays,
+  captureForegroundScene,
   type CapturedFrame,
   displayForWindow,
   getIdleSeconds,
@@ -105,10 +117,11 @@ import {
   sanitizeRuleDraft,
 } from './proactiveRules';
 import { SkillRegistry } from './skills';
-import { runDreaming } from './dreaming';
+import { runDreaming, writeWikiFile } from './dreaming';
 import { speakWithSay } from './tts';
 import { formatWikiPage, wikiDirectory } from './wiki';
 import { redactSensitive } from './redact';
+import { decideCompletion } from './memoryUpdate';
 
 const SPEECH_COOLDOWN_MS = 2 * 60_000;
 
@@ -172,7 +185,7 @@ function detectOcrTest(text?: string): TestResult {
 }
 
 export class BrainService {
-  private readonly client = new DeepSeekClient(getDeepSeekEnv());
+  private readonly client: DeepSeekClient;
   private readonly mock = new MockBrain();
   private readonly memory = new MemoryStore(app.getPath('userData'));
   private readonly listeners = new Set<(status: AppStatus) => void>();
@@ -204,6 +217,13 @@ export class BrainService {
   private typingNow = false;
   private lastScanKey = '';
   private activityGate = EMPTY_GATE;
+  // 前台归因：同时开着、但不属于“正在做的事”的窗口，只用于提示词里明确排除。
+  private backgroundWindows: WindowRef[] = [];
+  /** 记忆证据缓存：文件名的“记忆语气”校验用，60 秒内不重复查库 */
+  private memoryCorpusCache = { at: 0, text: '' };
+  // 卡点层：最近若干步的内存窗口（不查库），只在出现新信号时写一行日志。
+  private recentSteps: FrictionInput[] = [];
+  private lastFrictionSignature = '';
   // 知识层：本地技能目录 + 夜间整理的单飞锁。
   private readonly skills: SkillRegistry;
   private dreamInFlight: Promise<unknown> | null = null;
@@ -211,6 +231,14 @@ export class BrainService {
   private lastDreamCheckAt = 0;
 
   constructor() {
+    this.client = new DeepSeekClient(getDeepSeekEnv(), (usage) => {
+      try {
+        this.memory.recordTokenUsage(usage);
+        this.emit();
+      } catch (error) {
+        console.warn('[usage] 记录 token 用量失败', error);
+      }
+    });
     this.skills = new SkillRegistry([
       { dir: path.join(app.getPath('userData'), 'skills'), source: 'user' },
       { dir: path.join(process.cwd(), 'skills'), source: 'builtin' },
@@ -253,6 +281,7 @@ export class BrainService {
       perceptionPausedUntil: settings.perceptionPausedUntil,
       excludedApps: settings.excludedApps,
       visionCallsThisHour: this.visionCallsThisHour,
+      usageToday: this.memory.getTokenUsageSummary(localDayKey(Date.now())),
       scanStats: { ...this.scanStats },
       wikiPageCount: this.memory.getWikiCount(),
       ruleCount: this.memory.getRules(false).length,
@@ -728,11 +757,21 @@ export class BrainService {
     }
   }
 
-  private nextFocusMin(idleSec: number, at: number, app?: string): number {
+  private nextFocusMin(
+    idleSec: number,
+    at: number,
+    app?: string,
+    subject?: string,
+  ): number {
     if (idleSec >= 300 || app === 'loginwindow') return 0;
-    const gap = at - (this.state.lastScanAt ?? at);
-    if (!Number.isFinite(gap) || gap < 0 || gap > 10 * 60_000) return 0;
-    return this.state.focusMin + Math.round(gap / 60_000);
+    return nextFocusMinutes({
+      previousMin: this.state.focusMin,
+      previousAt: this.state.lastScanAt,
+      now: at,
+      idleSec,
+      previousSubject: this.state.focusSubject,
+      subject,
+    });
   }
 
   private async performScan(allowProactive: boolean): Promise<ScanResult> {
@@ -779,7 +818,9 @@ export class BrainService {
         lastCheckedAt: Date.now(),
         confidence: 1,
         evidence: ['隐私排除规则命中'],
-        focusMin: this.nextFocusMin(idleSec, Date.now(), active.app),
+        // 隐私应用里的时间不算“专注”：没有证据就别记账。
+        focusMin: 0,
+        focusSubject: undefined,
         captureKind: undefined,
         displayName: undefined,
       };
@@ -800,19 +841,26 @@ export class BrainService {
     const visibleWindows = await readOpenWindows();
     lap('open-windows');
     const allDisplays = screen.getAllDisplays();
-    // 任意一块屏上出现隐私应用时，整屏截图退回到前台窗口，避免把隐私内容拍进去。
+    // 任意一块屏上出现隐私应用时，连副屏环境也一起不拍，避免把隐私内容带进画面。
     const privacyFallback = visibleWindows.some((win) => {
       if (!win.bounds || win.app === active?.app || !this.isAppExcluded(win.app)) return false;
       return allDisplays.some((item) => rectsIntersect(win.bounds!, item.bounds));
     });
 
-    let frames: CapturedFrame[] = privacyFallback
-      ? []
-      : await captureAllDisplays(active, 1280);
-    if (privacyFallback) {
-      const single = await captureActiveWindow(1280);
-      if (single) frames = [single];
-    }
+    // 同时开着、但不是前台的窗口：只用来在提示词里“点名排除”，不当作活动证据。
+    this.backgroundWindows = visibleWindows
+      .filter(
+        (win) =>
+          win.app &&
+          win.title &&
+          !this.isAppExcluded(win.app) &&
+          !(active && sameApp(active.app, win.app)),
+      )
+      .map((win) => ({ app: win.app, title: win.title }))
+      .slice(0, 8);
+
+    // 第 1 张裁到前台窗口，副屏只作环境；任一副屏有隐私应用时只拍前台窗口。
+    let frames: CapturedFrame[] = await captureForegroundScene(active, 1280, !privacyFallback);
     if (frames.length === 0 && active) {
       const single = await captureActiveWindow(1280);
       if (single) frames = [single];
@@ -851,10 +899,21 @@ export class BrainService {
     }
 
     const ocrResults = await Promise.all(frames.map((frame) => runOcr(frame.base64)));
+    // 第 1 段是前台窗口的 OCR；其余是副屏环境，只能当背景，不能当“在做的事”。
+    const primaryOcr = ocrResults[0]?.text ?? '';
+    const ambientOcr = ocrResults
+      .slice(1)
+      .map((result, ambientIndex) =>
+        result
+          ? `【${frames[ambientIndex + 1]?.displayName ?? `显示器 ${ambientIndex + 2}`}】\n${result.text}`
+          : '',
+      )
+      .filter(Boolean)
+      .join('\n\n');
     const ocrText = ocrResults
       .map((result, index) =>
         result
-          ? `【${frames[index].displayName ?? `显示器 ${index + 1}`}】\n${result.text}`
+          ? `【${index === 0 ? '前台窗口' : frames[index].displayName ?? `显示器 ${index + 1}`}】\n${result.text}`
           : '',
       )
       .filter(Boolean)
@@ -872,12 +931,13 @@ export class BrainService {
       focus && focus.role.startsWith('AXText') && rawFocus.length >= 20 ? rawFocus : '';
 
     // 换应用/换窗口时不跟上一屏比：否则永远在“新增 80 行”。
+    // 只比前台窗口的 OCR：副屏的变化不代表用户在做的事变了。
     const scanKey = `${captured.app ?? ''}|${captured.title ?? ''}`;
     const change =
-      scanKey === this.lastScanKey ? diffLines(this.lastOcrText, ocrText) : emptyDiff();
+      scanKey === this.lastScanKey ? diffLines(this.lastOcrText, primaryOcr) : emptyDiff();
     this.lastScanKey = scanKey;
     this.typingNow = typingDelta(this.lastFocusContext, focusText).typing;
-    if (ocrText) this.lastOcrText = ocrText;
+    if (primaryOcr) this.lastOcrText = primaryOcr;
     if (focusText) this.lastFocusContext = focusText;
     // 整屏 OCR 的“新增 N 行”噪音太大（时钟、滚动、通知都会变），
     // 只保留真正值得打断的一条：新出现的报错。
@@ -893,15 +953,16 @@ export class BrainService {
         inspection = await this.client.inspectScreens(
           frames.map((frame, index) => ({
             base64: frame.base64,
-            label: frame.displayName ?? `显示器 ${index + 1}`,
-            // 第一张是前台屏；其余只作为环境，不参与“在做什么”的判断。
+            // 第 1 张裁到前台窗口，用「应用 — 窗口」标注，别让模型以为这是整屏。
+            label: index === 0 ? `${frame.app} — ${frame.title}` : frame.displayName ?? `显示器 ${index + 1}`,
             primary: index === 0,
           })),
           captured.app,
           captured.title,
           'low',
-          ocrText,
+          primaryOcr,
           focusText,
+          { background: this.backgroundWindows, ambientText: ambientOcr },
         );
         source = 'deepseek';
         if (this.apiStatus !== 'ok') {
@@ -932,12 +993,39 @@ export class BrainService {
       inspection.testStatus = ocrTest;
     }
 
+    // 前台归因：模型看错的窗口、或它顺手提到的其它应用，都不能进 activity。
+    const foregroundApp = captured.app || inspection.app;
+    const foregroundTitle = captured.title || inspection.title;
+    const focusEntity = extractEntity({
+      app: foregroundApp,
+      title: foregroundTitle,
+      doc: focus?.doc,
+    });
+    if (!inspectionMatchesForeground(inspection.app, foregroundApp)) {
+      console.info(
+        `[grounding] 丢弃本帧活动：模型自报「${inspection.app}」，前台是「${foregroundApp}」`,
+      );
+      inspection.activity = '';
+      inspection.headline = '';
+    }
+    const grounded = stripForeignAppMentions({
+      foreground: { app: foregroundApp, title: foregroundTitle },
+      background: this.backgroundWindows,
+      activity: inspection.activity,
+      headline: inspection.headline,
+    });
+    if (grounded.dropped.length) {
+      console.info(`[grounding] 剔除非前台应用表述：${grounded.dropped.join('、')}`);
+    }
+    inspection.activity = grounded.activity;
+    inspection.headline = grounded.headline;
+
     const evidence = inspection.evidence.map((item) => redactSensitive(item));
     for (const item of inspection.ambient ?? []) {
       if (item.trim()) evidence.push(`环境: ${redactSensitive(item.trim().slice(0, 60))}`);
     }
-    const ocrPreview = ocrResults
-      .flatMap((result) => result?.lines ?? [])
+    // 预览只取前台窗口的 OCR；副屏的行不能进“证据”。
+    const ocrPreview = (ocrResults[0]?.lines ?? [])
       .filter((line) => line.confidence >= 0.5)
       .slice(0, 3)
       .map((line) => line.text)
@@ -953,14 +1041,14 @@ export class BrainService {
 
     evidence.push(
       frames.length > 1
-        ? `截图范围：${frames.length} 块显示器（${frames
-            .map((frame, index) => frame.displayName ?? `显示器 ${index + 1}`)
-            .join(' + ')}）`
-        : captured.captureKind === 'display'
-          ? `截图范围：整屏${captured.displayName ? `（${captured.displayName}）` : ''}`
-          : privacyFallback
-            ? '截图范围：同屏有隐私应用，退回前台窗口'
-            : '截图范围：前台窗口',
+        ? `截图范围：前台窗口 + ${frames.length - 1} 块副屏（仅环境，不作活动证据）`
+        : captured.windowCropped
+          ? '截图范围：前台窗口（已裁掉同屏其它窗口）'
+          : captured.captureKind === 'window'
+            ? privacyFallback
+              ? '截图范围：同屏有隐私应用，退回前台窗口'
+              : '截图范围：前台窗口'
+            : `截图范围：整屏${captured.displayName ? `（${captured.displayName}）` : ''}`,
     );
 
     const previousTest = this.state.testResult;
@@ -981,11 +1069,18 @@ export class BrainService {
       console.info(`[salience] keep: ${decision.reason}`);
     }
 
+    const appChanged =
+      Boolean(this.state.app) && !sameApp(this.state.app ?? '', foregroundApp);
+    const focusSubject = `${foregroundApp}|${focusEntity}`;
+
     this.state = {
       ...this.state,
-      app: captured.app || inspection.app,
-      windowTitle: captured.title || inspection.title,
-      activity: decision.activity || this.state.activity,
+      app: foregroundApp,
+      windowTitle: foregroundTitle,
+      // 换了应用但本帧活动被剔空时，不要把上一个应用的活动挂到新应用上。
+      activity: decision.activity || (appChanged ? '' : this.state.activity),
+      headline:
+        inspection.headline || decision.activity || (appChanged ? '' : this.state.headline),
       testResult: nextTest,
       idleSec,
       lastScanAt: analyzedAt,
@@ -1002,12 +1097,14 @@ export class BrainService {
       captureKind: captured.captureKind,
       displayName: captured.displayName,
       evidence: evidence.slice(0, 8),
-      focusMin: this.nextFocusMin(idleSec, analyzedAt, captured.app || inspection.app),
+      focusMin: this.nextFocusMin(idleSec, analyzedAt, foregroundApp, focusSubject),
+      focusSubject,
     };
 
     this.maybeAutoAnchors(previousTest, nextTest, analyzedAt);
 
     const recordedActivity = this.state.activity?.trim();
+    const recordedEntity = focusEntity;
     if (
       recordedActivity &&
       recordedActivity !== INITIAL_STATE.activity &&
@@ -1019,18 +1116,18 @@ export class BrainService {
         app: this.state.app,
         title: this.state.windowTitle,
         activity: recordedActivity,
+        headline: this.state.headline,
+        progress: inspection.progress,
+        struggle: inspection.struggle,
         displayNames: this.state.displayNames,
         confidence: this.state.confidence,
         captureKind: this.state.captureKind,
         ocrText,
         focusText,
         changeNote: this.lastChangeNote,
-        entity: extractEntity({
-          app: this.state.app ?? '',
-          title: this.state.windowTitle ?? '',
-          doc: focus?.doc,
-        }),
+        entity: recordedEntity,
       });
+      this.noteFrictionStep(analyzedAt, recordedEntity, inspection);
       // 人离开屏幕时活动不会变，别把“挂着”算成同一步。
       if (idleSec < 300) {
         this.trackIntention({
@@ -1038,11 +1135,7 @@ export class BrainService {
           app: this.state.app ?? '',
           title: this.state.windowTitle ?? '',
           activity: recordedActivity,
-          entity: extractEntity({
-            app: this.state.app ?? '',
-            title: this.state.windowTitle ?? '',
-            doc: focus?.doc,
-          }),
+          entity: recordedEntity,
           focus: focusText,
           change: change.summary,
         });
@@ -1056,6 +1149,9 @@ export class BrainService {
     let companionMoment: CompanionMoment | null = null;
     let intentionPlan: UtterancePlan | null = null;
 
+    // 测试红绿是客观事实，不是对另一个 agent 对话的评论：
+    // 第三方对话里也可以说，但只用固定文案，不让模型展开。
+    const thirdPartyNow = this.thirdPartyDialogue().thirdParty;
     if (!dnd && !quiet && previousTest === 'fail' && nextTest === 'pass') {
       event = `test-pass: 截图显示测试从失败变为通过（${this.state.activity}）`;
     } else if (allowProactive && !dnd && !quiet) {
@@ -1066,7 +1162,11 @@ export class BrainService {
       if (!companionMoment) {
         // 有把握的“下一步”猜测优先于泛泛的观察；
         // 没把握时 maybeIntentionSuggestion 自己返回 null，不出声。
-        intentionPlan = await this.maybeIntentionSuggestion(now);
+        // 用户正在跟别的 agent 对话时，连“猜下一步”也不做。
+        if (!this.thirdPartyDialogue().thirdParty) {
+          intentionPlan = await this.maybeIntentionSuggestion(now);
+          if (intentionPlan) intentionPlan = this.guardPlanArtifacts(intentionPlan);
+        }
         if (!intentionPlan) event = observation;
       }
     }
@@ -1167,8 +1267,24 @@ export class BrainService {
         this.memory.recordProactiveDelivery({ eventType, text: event, suppressed: true });
         console.info(`[proactive] ${eventType} muted`);
       } else {
-        const generated = await this.generatePlan(event);
-        const plan = this.ensureAudible(event, generated.plan);
+        // 第三方对话里的独立提醒不调模型：固定文案，避免它顺手评论屏幕。
+        let plan: UtterancePlan;
+        let planSource: 'deepseek' | 'mock' = 'deepseek';
+        if (thirdPartyNow && event.startsWith('idle:')) {
+          plan = this.independentIdlePlan(event);
+          planSource = 'mock';
+        } else if (thirdPartyNow && event.startsWith('return:')) {
+          plan = this.independentReturnPlan();
+          planSource = 'mock';
+        } else if (thirdPartyNow && event.startsWith('test-')) {
+          plan = this.independentTestPlan(event);
+          planSource = 'mock';
+        } else {
+          const generated = await this.generatePlan(event);
+          planSource = generated.source;
+          // 文件名必须能在当前屏幕/证据里找到；编出来的名字整句删掉，删空就闭嘴。
+          plan = this.ensureAudible(event, this.guardPlanArtifacts(generated.plan));
+        }
         const canSpeak = Date.now() - this.lastSpokenAt >= SPEECH_COOLDOWN_MS;
         console.info(
           `[proactive] ${eventType} ${plan.say ? (canSpeak ? 'speak' : 'cooldown') : 'silent'}`,
@@ -1180,7 +1296,7 @@ export class BrainService {
             plan,
             state: { ...this.state },
             speakingMs,
-            source: generated.source,
+            source: planSource,
             origin: 'proactive',
             eventType,
           };
@@ -1242,17 +1358,89 @@ export class BrainService {
     return { allow: false, rule: gate.rule };
   }
 
+  private lastDialogueLoggedAt = 0;
+
+  private thirdPartyDialogue(): { thirdParty: boolean; reason: string } {
+    return detectThirdPartyDialogue({
+      app: this.state.app,
+      title: this.state.windowTitle,
+      activity: this.state.activity,
+      ocrText: this.lastOcrText,
+    });
+  }
+
+  private memoryCorpus(): string {
+    const now = Date.now();
+    if (now - this.memoryCorpusCache.at < 60_000) return this.memoryCorpusCache.text;
+    const anchors = this.memory.getAnchors(undefined, 8).map((anchor) => anchor.text);
+    const commitments = this.memory.getCommitments('open', 8).map((commitment) => commitment.text);
+    const text = [this.memory.getAgentMemory(), ...anchors, ...commitments]
+      .filter(Boolean)
+      .join('\n');
+    this.memoryCorpusCache = { at: now, text };
+    return text;
+  }
+
+  /**
+   * 提醒文案里的文件名必须有依据：
+   * - “现在翻下/这个文件里” → 必须在当前屏幕/证据里出现；
+   * - “你之前提到/昨天说” → 可以在长期记忆、承诺、锚点里出现。
+   * 两边都查不到的（capabilities.json），说明模型在拿猜测填空白，这句不能播。
+   */
+  private guardPlanArtifacts(plan: UtterancePlan): UtterancePlan {
+    if (!plan.say) return plan;
+    const visible = [
+      this.state.windowTitle,
+      this.state.activity,
+      this.state.headline,
+      ...(this.state.evidence ?? []),
+      this.lastOcrText,
+      this.lastFocusContext,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join('\n');
+    const context = { visibleText: visible, memoryText: this.memoryCorpus() };
+
+    const display = stripUnsupportedArtifactSentencesIn(plan.displayText, context);
+    const speech = stripUnsupportedArtifactSentencesIn(plan.speechText, context);
+    const dropped = [...display.dropped, ...speech.dropped];
+    if (dropped.length === 0) return plan;
+
+    console.info(`[artifact] 拦截无依据的文件名：${dropped.join('、')}`);
+    if (!display.text || !speech.text) {
+      return {
+        ...plan,
+        say: false,
+        displayText: '',
+        speechText: '',
+        reason: `${plan.reason ?? ''}（文件名既不在屏幕也不在记忆里，已闭嘴）`.slice(0, 200),
+      };
+    }
+    return {
+      ...plan,
+      displayText: display.text,
+      speechText: speech.text,
+      reason: `${plan.reason ?? ''}（已剔除无依据的文件名）`.slice(0, 200),
+    };
+  }
+
   private buildObservationEvent(
     idleSec: number,
     now: number,
     wasIdle: number,
   ): string | null {
-    // 离开 10 分钟以上再回来，先打个招呼。
+    const thirdParty = this.thirdPartyDialogue().thirdParty;
+
+    // 离开 10 分钟以上再回来，先打个招呼。回来属于独立频道，不依赖对话内容。
     if (wasIdle >= 600 && idleSec < 60) {
-      return `return: 用户离开 ${Math.round(wasIdle / 60)} 分钟后回来了`;
+      if (participationFor('return', { thirdParty }).mode !== 'silent') {
+        return `return: 用户离开 ${Math.round(wasIdle / 60)} 分钟后回来了`;
+      }
     }
 
     if (idleSec >= 600) {
+      // 空闲提醒也是独立频道：即使他在等 DSH，也可以提醒休息。
+      if (participationFor('idle', { thirdParty }).mode === 'silent') return null;
       if (now - this.lastIdleNudgeAt >= 30 * 60_000) {
         return `idle: 用户已经 ${Math.round(idleSec / 60)} 分钟没有操作`;
       }
@@ -1261,9 +1449,23 @@ export class BrainService {
 
     if (this.state.focusMin < 25) this.lastFocusMilestone = 0;
 
+    // 这里只静音“屏幕频道”：普通观察、猜下一步、专注里程碑。
+    // 回来/空闲已经在上面作为独立提醒放行——它们不依赖对话内容。
+    if (thirdParty) {
+      if (now - this.lastDialogueLoggedAt >= 5 * 60_000) {
+        console.info('[dialogue] 屏幕频道静音：用户在跟另一个 agent 对话');
+        this.lastDialogueLoggedAt = now;
+      }
+      return null;
+    }
+
     const milestone = Math.floor(this.state.focusMin / 25);
     if (this.state.focusMin >= 25 && milestone > this.lastFocusMilestone && idleSec < 300) {
-      return `focus-milestone: 连续专注 ${this.state.focusMin} 分钟`;
+      // 带上任务身份：提醒只能围绕这一个前台任务说，别的窗口没有依据。
+      const subject = focusSubjectLabel(this.state.focusSubject);
+      return `focus-milestone: 连续专注 ${this.state.focusMin} 分钟${
+        subject ? `，当前前台任务只有「${subject}」` : ''
+      }`;
     }
 
     const activity = this.state.activity?.trim();
@@ -1283,6 +1485,30 @@ export class BrainService {
     const change = this.lastChangeNote ? `；刚刚${this.lastChangeNote}` : '';
     const typing = this.typingNow ? '；正在打字' : '';
     return `observe: 用户正在「${activity.slice(0, 80)}」${change}${typing}${previous}`;
+  }
+
+  /**
+   * 卡点判据：把这一步喂进内存窗口，出现新信号时记一行日志。
+   * 判据本身在 friction.ts 里，是纯函数、可单测；这里只负责喂数据和去重。
+   */
+  private noteFrictionStep(at: number, entity: string, inspection: Inspection): void {
+    this.recentSteps.push({
+      at,
+      app: this.state.app,
+      entity,
+      progress: inspection.progress,
+      struggle: inspection.struggle,
+      changeNote: this.lastChangeNote,
+    });
+    if (this.recentSteps.length > 12) this.recentSteps.shift();
+
+    const signals = detectFriction(this.recentSteps, at);
+    const signature = signals.map((signal) => `${signal.kind}:${signal.firstAt}`).join('|');
+    if (!signature || signature === this.lastFrictionSignature) return;
+    this.lastFrictionSignature = signature;
+    for (const signal of signals) {
+      console.info(`[friction] ${describeFriction(signal)}`);
+    }
   }
 
   /**
@@ -1609,6 +1835,55 @@ export class BrainService {
     };
   }
 
+  /** 第三方对话里的空闲提醒：不调模型，不提屏幕内容。 */
+  private independentIdlePlan(event: string): UtterancePlan {
+    const minutes = /(\d+)/.exec(event)?.[1];
+    const text = minutes
+      ? `你已经 ${minutes} 分钟没操作了。要是在等回复，先歇会儿也行。`
+      : '你有一阵没操作了。要是在等回复，先歇会儿也行。';
+    return {
+      say: true,
+      displayText: text,
+      speechText: text,
+      emotion: 'comfort',
+      motion: 'comfort',
+      urgency: 'low',
+      evidenceIds: ['independent:idle'],
+      reason: '第三方对话中的独立休息提醒',
+    };
+  }
+
+  /** 第三方对话里的测试红绿：只说事实，不评论别的 agent，也不建议下一步。 */
+  private independentTestPlan(event: string): UtterancePlan {
+    const pass = /test-pass/.test(event);
+    const text = pass ? '测试从失败变通过了。' : '测试又红了。';
+    return {
+      say: true,
+      displayText: text,
+      speechText: text,
+      emotion: pass ? 'celebrate' : 'comfort',
+      motion: pass ? 'celebrate' : 'comfort',
+      urgency: pass ? 'medium' : 'low',
+      evidenceIds: [pass ? 'test-pass' : 'test-fail'],
+      reason: '第三方对话中的客观测试结果',
+    };
+  }
+
+  /** 第三方对话里的回来问候：固定文案，不调模型。 */
+  private independentReturnPlan(): UtterancePlan {
+    const text = '回来了。刚才那会儿我帮你看着。';
+    return {
+      say: true,
+      displayText: text,
+      speechText: text,
+      emotion: 'think',
+      motion: 'think',
+      urgency: 'low',
+      evidenceIds: ['independent:return'],
+      reason: '第三方对话中的独立问候',
+    };
+  }
+
   private ensureAudible(event: string, plan: UtterancePlan): UtterancePlan {
     if (plan.say) return plan;
     if (!event.startsWith('return:')) return plan;
@@ -1809,6 +2084,70 @@ export class BrainService {
     return parts.join('\n\n').slice(0, 4200);
   }
 
+  /**
+   * 用户说“已经完成/发出去了/不用了”时，先把匹配到的待办立刻标完成。
+   * 这样不用等到夜间 Dreaming；模型没调用工具也不会把“清掉了”说假。
+   */
+  private autoCompleteMemory(message: string): {
+    cue: boolean;
+    completed: Array<{ kind: string; text: string; page?: string }>;
+    candidates: Array<{ kind: string; text: string; page?: string; ageDays: number }>;
+    ambiguous: boolean;
+  } {
+    const items = this.memory.listOpenMemoryItems('', 100);
+    const decision = decideCompletion(message, items);
+    if (!decision.cue) {
+      return { cue: false, completed: [], candidates: [], ambiguous: false };
+    }
+    if (decision.auto.length === 0) {
+      return {
+        cue: true,
+        completed: [],
+        candidates: decision.matches.map((item) => ({
+          kind: item.kind,
+          text: item.text,
+          ...(item.pageName ? { page: item.pageName } : {}),
+          ageDays: item.ageDays,
+        })),
+        ambiguous: decision.ambiguous,
+      };
+    }
+
+    const completed: Array<{ kind: string; text: string; page?: string }> = [];
+    const pages = new Map<string, ReturnType<MemoryStore['getWikiPage']>>();
+    const reason = message.replace(/\s+/g, ' ').trim().slice(0, 160);
+    for (const item of decision.auto) {
+      if (item.kind === 'commitment') {
+        const result = this.memory.completeCommitmentByText(item.text);
+        if (result && !result.already) {
+          completed.push({ kind: 'commitment', text: result.commitment.text });
+        }
+        continue;
+      }
+      const pageKey = item.pageId ?? item.pageName ?? '';
+      const result = this.memory.completeWikiItem(pageKey, item.id, reason);
+      if (result && !result.already) {
+        completed.push({ kind: 'wiki', text: result.item.text, page: result.page.name });
+        pages.set(result.page.id, result.page);
+      }
+    }
+    for (const page of pages.values()) {
+      if (page) writeWikiFile(app.getPath('userData'), page);
+    }
+    if (completed.length > 0) this.emit();
+    return {
+      cue: true,
+      completed,
+      candidates: decision.matches.map((item) => ({
+        kind: item.kind,
+        text: item.text,
+        ...(item.pageName ? { page: item.pageName } : {}),
+        ageDays: item.ageDays,
+      })),
+      ambiguous: decision.ambiguous,
+    };
+  }
+
   async chat(text: string, history: ChatMessage[] = []): Promise<ChatReply> {
     const message = text.trim().slice(0, 1000);
     if (!message) return { text: '你说。', source: 'mock' };
@@ -1816,8 +2155,21 @@ export class BrainService {
     const autoMemoryEnabled = this.memory.getSettings().autoMemory;
     const explicitRemember = /(记住|记一下|别忘|以后都|以后请)/.test(message);
     this.lastUserAskedToRemember = explicitRemember;
+    const autoCompletion = this.autoCompleteMemory(message);
     const learnedRule = await this.detectProactiveFeedback(message);
     const knowledgeText = this.knowledgeContext(message);
+    const completionNote = autoCompletion.completed.length
+      ? `【刚刚已按用户的话标记完成，不要再当待办，也不要再问要不要清掉】\n${autoCompletion.completed
+          .map((item) => `- ${item.kind === 'wiki' ? 'wiki' : '承诺'}：${item.text}`)
+          .join('\n')}`
+      : autoCompletion.ambiguous
+        ? `【用户说完成了，但匹配到多条待办；先列出让用户确认，不要自动全关】\n${autoCompletion.candidates
+            .slice(0, 8)
+            .map((item) => `- ${item.text}${item.page ? `（${item.page}）` : ''}`)
+            .join('\n')}`
+        : autoCompletion.cue
+          ? '【用户说完成了，但没有匹配到待办；先调用 list_open_items 确认，不要声称已经清掉】'
+          : '';
     const companion = this.memory.getCompanionToday();
     const companionLines = [
       companion.anchors.length
@@ -1852,7 +2204,7 @@ export class BrainService {
         : ''
     }${
       correctionContext ? `\n\n【用户纠正过的事实，优先于上面的时间线】\n${correctionContext}` : ''
-    }${knowledgeText ? `\n\n${knowledgeText}` : ''}`;
+    }${knowledgeText ? `\n\n${knowledgeText}` : ''}${completionNote ? `\n\n${completionNote}` : ''}`;
     const correction = await this.handleCorrection(message, history);
     if (correction) {
       this.memory.appendMessage('user', message);
@@ -1863,6 +2215,7 @@ export class BrainService {
     let replyText = '';
     let source: 'deepseek' | 'mock' = 'mock';
     let rememberedByTool = false;
+    let memoryUpdatedByTool = false;
 
     if (this.shouldTryApi()) {
       try {
@@ -1881,12 +2234,12 @@ export class BrainService {
           async (name, args) => {
             const output = await this.executeTool(name, args);
             if (
-              name === 'remember' &&
               output &&
               typeof output === 'object' &&
               (output as { ok?: unknown }).ok === true
             ) {
-              rememberedByTool = true;
+              if (name === 'remember') rememberedByTool = true;
+              if (name === 'complete_memory_item') memoryUpdatedByTool = true;
             }
             return output;
           },
@@ -1943,6 +2296,18 @@ export class BrainService {
       replyText = `${replyText}\n\n（${this.ruleAcknowledgment(learnedRule)}）`;
     }
 
+    if (autoCompletion.completed.length > 0) {
+      const names = autoCompletion.completed.map((item) => `「${item.text}」`).join('、');
+      const mentioned = autoCompletion.completed.every((item) => replyText.includes(item.text));
+      if (!mentioned) replyText = `${replyText}\n\n（已把${names}标成完成，并写进今天的记忆。）`;
+    } else if (
+      !memoryUpdatedByTool &&
+      /(清掉|清空|标成完成|不再提醒|从待办里|待办.*(删|清))/.test(replyText) &&
+      !/需要先确认|还没真正|没有匹配/.test(replyText)
+    ) {
+      replyText = `${replyText}\n\n（我先确认一下对应的是哪条待办，暂时还没真正清掉；你说“哪一条”我就关。）`;
+    }
+
     this.memory.appendMessage('user', message);
     this.memory.appendMessage('assistant', replyText);
     this.emit();
@@ -1951,6 +2316,7 @@ export class BrainService {
       !autoFact &&
       !rememberedByTool &&
       !learnedRule &&
+      autoCompletion.completed.length === 0 &&
       this.memory.getSettings().autoMemory &&
       message.length >= 8
     ) {
@@ -2184,6 +2550,113 @@ export class BrainService {
           steps: result.steps,
         };
       }
+      case 'list_open_items': {
+        const query = typeof args.query === 'string' ? args.query : '';
+        const items = this.memory.listOpenMemoryItems(query, 40);
+        return {
+          items: items.map((item) => ({
+            kind: item.kind,
+            id: item.id,
+            page: item.pageName ?? '',
+            text: item.text,
+            ageDays: item.ageDays,
+          })),
+        };
+      }
+      case 'complete_memory_item': {
+        const raw = Array.isArray(args.items) ? args.items : [];
+        const reason = typeof args.reason === 'string' ? args.reason : '';
+        const completed: Array<{ kind: string; text: string; page?: string; id: string }> = [];
+        const already: Array<{ kind: string; text: string; page?: string; id: string }> = [];
+        const notFound: string[] = [];
+        const pagesToWrite = new Map<string, ReturnType<MemoryStore['getWikiPage']>>();
+
+        for (const rawItem of raw) {
+          if (!rawItem || typeof rawItem !== 'object') continue;
+          const target = rawItem as Record<string, unknown>;
+          const text = typeof target.text === 'string' ? target.text : '';
+          const id = typeof target.id === 'string' ? target.id : '';
+          const kind =
+            target.kind === 'commitment'
+              ? 'commitment'
+              : target.kind === 'wiki'
+                ? 'wiki'
+                : target.page
+                  ? 'wiki'
+                  : 'commitment';
+          if (!text && !id) continue;
+
+          if (kind === 'commitment') {
+            const candidate = id
+              ? this.memory.getCommitments('all', 200).find((item) => item.id === id)
+              : undefined;
+            let result = candidate
+              ? candidate.status === 'done'
+                ? { commitment: candidate, already: true }
+                : this.memory.completeCommitment(candidate.id, true)
+                  ? { commitment: candidate, already: false }
+                  : { commitment: candidate, already: true }
+              : this.memory.completeCommitmentByText(text);
+            if (!result) {
+              notFound.push(`承诺：${text || id}`);
+              continue;
+            }
+            if (result.already) {
+              already.push({ kind: 'commitment', id: result.commitment.id, text: result.commitment.text });
+            } else {
+              completed.push({
+                kind: 'commitment',
+                id: result.commitment.id,
+                text: result.commitment.text,
+              });
+            }
+            continue;
+          }
+
+          let pageKey = typeof target.page === 'string' ? target.page : '';
+          if (!pageKey) {
+            const match = this.memory
+              .listOpenMemoryItems(text || id, 20)
+              .find((item) => item.kind === 'wiki' && (item.id === id || !id));
+            pageKey = match?.pageId ?? '';
+          }
+          const result = pageKey
+            ? this.memory.completeWikiItem(pageKey, id || text, reason)
+            : null;
+          if (!result) {
+            notFound.push(`wiki：${text || id}`);
+            continue;
+          }
+          if (result.already) {
+            already.push({
+              kind: 'wiki',
+              id: result.item.id,
+              text: result.item.text,
+              page: result.page.name,
+            });
+          } else {
+            completed.push({
+              kind: 'wiki',
+              id: result.item.id,
+              text: result.item.text,
+              page: result.page.name,
+            });
+            pagesToWrite.set(result.page.id, result.page);
+          }
+        }
+
+        for (const page of pagesToWrite.values()) {
+          if (page) writeWikiFile(app.getPath('userData'), page);
+        }
+        if (completed.length > 0) this.emit();
+        return {
+          ok: completed.length > 0 || already.length > 0,
+          completed,
+          already,
+          notFound,
+          remaining: this.memory.listOpenMemoryItems('', 20).length,
+        };
+      }
       case 'remember': {
         if (!this.memory.getSettings().autoMemory && !this.lastUserAskedToRemember) {
           return { ok: false, error: '自动记忆已关闭，只有用户明确要求时才能保存' };
@@ -2238,8 +2711,12 @@ export class BrainService {
             summary: page.summary.replace(/\[\[[^\]]+\]\]/g, '').slice(0, 260),
             openItems: page.items
               .filter((item) => item.status === 'open')
-              .slice(0, 5)
-              .map((item) => item.text),
+              .slice(0, 8)
+              .map((item) => ({
+                id: item.id,
+                text: item.text,
+                ageDays: Math.max(0, Math.floor((Date.now() - item.at) / (24 * 60 * 60_000))),
+              })),
             updatedAt: page.updatedAt,
           })),
         };
@@ -2252,8 +2729,13 @@ export class BrainService {
           this.memory.searchWiki(key, 1)[0];
         if (!page) return { error: `没有找到页面：${key}` };
         const items = page.items
-          .slice(0, 15)
-          .map((item) => `- [${item.status === 'done' ? 'x' : ' '}] ${item.text}`)
+          .slice(0, 20)
+          .map((item) => {
+            const age = Math.max(0, Math.floor((Date.now() - item.at) / (24 * 60 * 60_000)));
+            return `- [${item.id}] [${item.status === 'done' ? 'x' : ' '}] ${item.text}${
+              item.status === 'open' && age >= 7 ? `（${age} 天未动）` : ''
+            }`;
+          })
           .join('\n');
         const sources = page.sources
           .slice(0, 6)
@@ -2313,7 +2795,11 @@ export class BrainService {
 
     if (this.shouldTryApi()) {
       try {
-        plan = await this.client.generatePlan(this.state, event);
+        plan = await this.client.generatePlan(this.state, event, {
+          background: this.backgroundWindows,
+          thirdParty: this.thirdPartyDialogue().thirdParty,
+          channel: event.split(':')[0],
+        });
         source = 'deepseek';
         if (this.apiStatus !== 'ok') {
           this.apiStatus = 'ok';

@@ -21,6 +21,7 @@ import {
   promoteClues,
   sanitizeRuleDraft,
 } from './proactiveRules.ts';
+import { clusterIntentions, dayPrefixesBetween, describeTask } from './tasks.ts';
 import {
   applyWikiDraft,
   formatWikiRegistry,
@@ -482,6 +483,21 @@ export async function runDreaming(options: DreamingOptions): Promise<DreamRun> {
     }
     if (aborted()) return finishAborted();
     store.saveDailyReport(day, digest);
+
+    // 把窗口内的意图段聚成"几件事"：跨应用、按时间间隔连起来，不调模型。
+    // 这一步只为 C 层（这几天在做什么）服务，不影响当天实时判断。
+    let taskCount = 0;
+    try {
+      const intentions = store.getIntentionsSince(since, 500);
+      const groups = clusterIntentions(intentions);
+      taskCount = store.replaceTaskGroups(groups, dayPrefixesBetween(since, now));
+      if (groups.length > 0) {
+        notes.push(`聚成 ${taskCount} 件事`);
+        for (const group of groups.slice(-3)) console.info(`[task] ${describeTask(group)}`);
+      }
+    } catch (error) {
+      notes.push(`任务归并失败：${error instanceof Error ? error.message.slice(0, 80) : ''}`);
+    }
 
     let summary = localAgentSummary(store, updatedPages, updatedRules);
     if (client.configured) {

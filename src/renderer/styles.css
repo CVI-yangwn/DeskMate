@@ -568,6 +568,12 @@ body[data-route="panel"] ::selection {
   font-weight: 400;
   letter-spacing: 0.01em;
   line-height: 1.66;
+  /* 溢出由展示层兜住：最多两行，其余交给 title 悬停看全。
+     不要在提示词里为了这一行字去压模型的记忆字段。 */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .intent-line {

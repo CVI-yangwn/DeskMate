@@ -19,6 +19,7 @@ export class MockBrain {
       app,
       title,
       activity: '（mock）暂时无法分析截图',
+      headline: '（mock）暂时无法分析截图',
       testStatus: 'none',
       progress: 0,
       struggle: 0,

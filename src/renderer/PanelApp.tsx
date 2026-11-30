@@ -10,6 +10,7 @@ import type {
   SayVoice,
 } from '../shared/types';
 import { KnowledgePanel } from './KnowledgePanel';
+import { formatUsd, usageDetail, usageLine } from './usageFormat';
 
 function now(): number {
   return Date.now();
@@ -694,6 +695,7 @@ export default function PanelApp() {
   }
 
   const state = status?.state;
+  const usage = status?.usageToday;
   const dndOn = Boolean(status?.dnd);
   const voiceOn = status?.voiceEnabled !== false;
   const screenLabel =
@@ -710,9 +712,14 @@ export default function PanelApp() {
   const locked = rawApp.toLowerCase() === 'loginwindow';
   const appName = locked ? '屏幕已锁定' : rawApp || '等待扫描';
   const windowTitle = locked ? '解锁后自动恢复感知' : meaningful(state?.windowTitle) || '窗口标题不可用';
+  // 面板只显示一行：优先用短字段 headline，没有才退回 activity（记忆字段，可能很长）。
   const activity = locked
     ? '你离开了一会儿。解锁后我会继续看着。'
-    : meaningful(state?.activity) || '还没有扫描。点一下“扫描屏幕”，我看看你在做什么。';
+    : meaningful(state?.headline) ||
+      meaningful(state?.activity) ||
+      '还没有扫描。点一下“扫描屏幕”，我看看你在做什么。';
+  // 长句在窄卡片里只露第一句，溢出交给 CSS，不靠模型压字数。
+  const activityLine = activity.length > 64 ? `${activity.slice(0, 64)}…` : activity;
   const noForeground = !rawApp || rawApp === 'Desktop';
   const perceptionPaused = (status?.perceptionPausedUntil ?? 0) > Date.now();
   const analyzedAt = state?.lastAnalyzedAt ?? state?.lastScanAt;
@@ -875,7 +882,10 @@ export default function PanelApp() {
             <h1 className={`context-app ${locked ? 'locked' : ''}`}>{appName}</h1>
             <p className="context-window">{windowTitle}</p>
 
-            <p className="activity">{activity}</p>
+            {/* 标题用整句，便于悬停看全；行内只显示第一句，溢出交给 CSS。 */}
+            <p className="activity" title={activity}>
+              {activityLine}
+            </p>
 
             {intentions?.current ? (
               <div className="intent-line" title={intentions.current.app}>
@@ -927,7 +937,9 @@ export default function PanelApp() {
               <span>专注 {state?.focusMin ?? 0} 分</span>
               <span>扫描 {formatClock(state?.lastScanAt)}</span>
               {confidence > 0 && <span>置信 {Math.round(confidence * 100)}%</span>}
-              <span>{screenLabel}</span>
+              {usage && usage.calls > 0 && (
+                <span title={usageDetail(usage)}>今日 {formatUsd(usage.costUsd)}</span>
+              )}
             </div>
 
             <div className="action-row">
@@ -965,6 +977,7 @@ export default function PanelApp() {
                     {captureLabel}
                   </span>
                 )}
+                <span>{screenLabel}</span>
                 {noForeground && <span className="stale-text">未读前台应用</span>}
                 <span>{state?.ocrLines ? `OCR ${state.ocrLines} 行` : '视觉分析'}</span>
                 <span>{scanDuration > 0 ? `${Math.round(scanDuration / 100) / 10}s` : '—'}</span>
@@ -973,6 +986,7 @@ export default function PanelApp() {
                   扫描 {scanStats.total} 次 · 分析 {scanStats.analyzed} 次
                 </span>
                 <span>视觉 {status?.visionCallsThisHour ?? 0} 次/小时</span>
+                {usageLine(usage) && <span title={usageDetail(usage)}>{usageLine(usage)}</span>}
                 {stateStale && <span className="stale-text">状态可能过期</span>}
               </div>
               <div className="context-api" title={status?.apiMessage}>
@@ -1113,7 +1127,7 @@ export default function PanelApp() {
         </section>
         )}
 
-        {activeTab === 'knowledge' && <KnowledgePanel lastDreamAt={status?.lastDreamAt} />}
+        {activeTab === 'knowledge' && <KnowledgePanel lastDreamAt={status?.lastDreamAt} usageToday={status?.usageToday} />}
 
         {activeTab === 'today' && (
           <section className="card today-page">

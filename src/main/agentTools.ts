@@ -113,6 +113,49 @@ export const AGENT_TOOLS: ToolDefinition[] = [
   {
     type: 'function',
     function: {
+      name: 'list_open_items',
+      description:
+        '列出当前所有未完成的 wiki 条目和承诺（待办），带页面名、条目 id 和已挂天数。用户说“那个待办/实践表/邮件”但不确定是哪条时先用它；不要凭记忆猜。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '可选：项目名、条目关键词；不填列全部' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'complete_memory_item',
+      description:
+        '把用户明确说“已经完成/发出去了/不用了/清掉”的待办标成完成。必须先把真实条目找出来（可用 list_open_items / read_wiki_page），再传 items；同一条消息里提到的多条要一次全部传。工具返回 ok 之前，绝不能回复“已清掉/已完成”。',
+      parameters: {
+        type: 'object',
+        properties: {
+          items: {
+            type: 'array',
+            description: '要标完成的条目；一条消息里有多条就传多项',
+            items: {
+              type: 'object',
+              properties: {
+                kind: { type: 'string', enum: ['wiki', 'commitment'], description: 'wiki 条目或承诺' },
+                page: { type: 'string', description: 'wiki 页面名或 id；承诺可省略' },
+                id: { type: 'string', description: '条目 id；不确定时用 text' },
+                text: { type: 'string', description: '条目原文，用于在 id 不确定时匹配' },
+              },
+              required: ['kind', 'text'],
+            },
+          },
+          reason: { type: 'string', description: '用户原话依据，例如“他说实践表已经发出去了”' },
+        },
+        required: ['items'],
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'list_skills',
       description: '列出可用的本地技能（名称、用途、触发场景）。',
       parameters: { type: 'object', properties: {} },
