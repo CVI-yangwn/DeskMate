@@ -20,3 +20,8 @@ evals/gui/
 native/gui
 native/axdump
 .tmp/
+
+# local research notes and runtime data
+.arxiv/
+.refs/
+.run/
